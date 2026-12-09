@@ -34,6 +34,21 @@ set_target_properties(
   POSITION_INDEPENDENT_CODE ON
 )
 
+fetch_package("github:ngtcp2/nghttp3@1.19.0" SOURCE_DIR nghttp3 BINARY_DIR nghttp3_build PATCHES patches/01-nghttp3-check-target.patch)
+
+set_target_properties(
+  nghttp3_static
+  PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+)
+
+target_include_directories(
+  nghttp3_static
+  INTERFACE
+    "$<BUILD_INTERFACE:${nghttp3}/lib/includes>"
+    "$<BUILD_INTERFACE:${nghttp3_build}/lib/includes>"
+)
+
 add_library(ngtcp2_crypto_boringssl STATIC)
 
 set_target_properties(
@@ -113,5 +128,6 @@ target_link_libraries(
   PRIVATE
     ngtcp2_crypto_boringssl
     ngtcp2_static
+    nghttp3_static
     ssl
 )

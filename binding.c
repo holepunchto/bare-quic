@@ -15,6 +15,10 @@
 #include "certificates.h"
 #include "lib/endpoint.h"
 
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#endif
+
 // Receiving several datagrams per call, where supported, takes a chunk of
 // 64 KiB per datagram.
 #define BARE_QUIC_RECV_BATCH_SIZE  5
@@ -1493,8 +1497,10 @@ bare_quic_connect(js_env_t *env, js_callback_info_t *info) {
   size_t ticket_len = 0;
   bare_quic__get_view(env, argv[7], &ticket, &ticket_len);
 
+  bool http3 = tls->alpn_len == 3 && memcmp(tls->alpn, "\x02h3", 3) == 0;
+
   uint32_t session;
-  err = bare_quic_endpoint_connect(endpoint->quic, &config, ssl, (struct sockaddr *) &addr, ticket, ticket_len, &session);
+  err = bare_quic_endpoint_connect(endpoint->quic, &config, ssl, (struct sockaddr *) &addr, ticket, ticket_len, http3, &session);
 
   if (err < 0) {
     err = js_throw_error(env, "ERR_QUIC_CONNECTION_FAILED", "Failed to create session");
@@ -1701,7 +1707,26 @@ bare_quic_open_stream(js_env_t *env, js_callback_info_t *info) {
   return result;
 }
 
-// streamWrite(handle, session, stream, chunks, end)
+// sessionShutdown(handle, session)
+static js_value_t *
+bare_quic_session_shutdown_js(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 2;
+  js_value_t *argv[2];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  bare_quic_endpoint_t *endpoint = bare_quic__get_live_endpoint(env, argv[0]);
+  if (endpoint == NULL) return NULL;
+
+  bare_quic_session_shutdown(endpoint->quic, bare_quic__get_uint32(env, argv[1]));
+
+  return NULL;
+}
+
+// streamWrite(handle, session, stream, chunks, flags)
 static js_value_t *
 bare_quic_stream_write_js(js_env_t *env, js_callback_info_t *info) {
   int err;
@@ -1753,7 +1778,7 @@ bare_quic_stream_write_js(js_env_t *env, js_callback_info_t *info) {
     bare_quic__get_uint64(env, argv[2]),
     chunks,
     len,
-    bare_quic__get_bool(env, argv[4])
+    bare_quic__get_uint32(env, argv[4])
   );
 
   free(chunks);
@@ -1805,6 +1830,72 @@ bare_quic_stream_read_js(js_env_t *env, js_callback_info_t *info) {
   bare_quic_stream_read(endpoint->quic, session, stream, data, (size_t) len);
 
   return buffer;
+}
+
+// streamSendHeaders(handle, session, stream, kind, fields, terminal) returns
+// whether the headers were queued.
+static js_value_t *
+bare_quic_stream_send_headers_js(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 6;
+  js_value_t *argv[6];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  bool queued = false;
+
+  bare_quic_endpoint_t *endpoint = bare_quic__get_live_endpoint(env, argv[0]);
+
+  if (endpoint) {
+    uint8_t *fields;
+    size_t len;
+    bare_quic__get_view(env, argv[4], &fields, &len);
+
+    err = bare_quic_stream_send_headers(
+      endpoint->quic,
+      bare_quic__get_uint32(env, argv[1]),
+      bare_quic__get_uint64(env, argv[2]),
+      (int) bare_quic__get_uint32(env, argv[3]),
+      fields,
+      len,
+      bare_quic__get_bool(env, argv[5])
+    );
+
+    queued = err == 0;
+  }
+
+  js_value_t *result;
+  err = js_get_boolean(env, queued, &result);
+  assert(err == 0);
+
+  return result;
+}
+
+// streamSetPriority(handle, session, stream, urgency, incremental)
+static js_value_t *
+bare_quic_stream_set_priority_js(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 5;
+  js_value_t *argv[5];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  bare_quic_endpoint_t *endpoint = bare_quic__get_live_endpoint(env, argv[0]);
+  if (endpoint == NULL) return NULL;
+
+  bare_quic_stream_set_priority(
+    endpoint->quic,
+    bare_quic__get_uint32(env, argv[1]),
+    bare_quic__get_uint64(env, argv[2]),
+    bare_quic__get_uint32(env, argv[3]),
+    bare_quic__get_bool(env, argv[4])
+  );
+
+  return NULL;
 }
 
 // streamShutdown(handle, session, stream, read, code)
@@ -2127,10 +2218,13 @@ bare_quic_exports(js_env_t *env, js_value_t *exports) {
   V("setLimits", bare_quic_set_limits)
   V("endpointStats", bare_quic_endpoint_stats_get)
   V("sessionClose", bare_quic_session_close_js)
+  V("sessionShutdown", bare_quic_session_shutdown_js)
   V("openStream", bare_quic_open_stream)
   V("streamWrite", bare_quic_stream_write_js)
   V("streamRead", bare_quic_stream_read_js)
   V("streamShutdown", bare_quic_stream_shutdown_js)
+  V("streamSendHeaders", bare_quic_stream_send_headers_js)
+  V("streamSetPriority", bare_quic_stream_set_priority_js)
   V("sendDatagram", bare_quic_send_datagram)
   V("sessionInfo", bare_quic_session_info_js)
   V("sessionStats", bare_quic_session_stats_js)

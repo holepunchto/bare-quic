@@ -6,6 +6,9 @@ const key = require('./test/fixtures/key.pem', { with: { type: 'binary' } })
 
 const identity = { certs: [cert], keys: [key] }
 
+// Raw streams need a protocol other than HTTP/3.
+const alpn = 'test'
+
 test('bidirectional stream echo', async (t) => {
   const { session } = await pair(t, (session) => {
     session.on('stream', (stream) => stream.pipe(stream))
@@ -13,7 +16,7 @@ test('bidirectional stream echo', async (t) => {
 
   const info = await session.opened
 
-  t.is(info.protocol, 'h3')
+  t.is(info.protocol, alpn)
   t.is(info.validationErrorCode, 0)
 
   const stream = await session.createBidirectionalStream()
@@ -272,18 +275,18 @@ test('session resumption with early data', async (t) => {
     (session) => {
       session.on('stream', (stream) => stream.pipe(stream))
     },
-    { endpoint: { address: '127.0.0.1:0' }, sni: { '*': identity } }
+    { endpoint: { address: '127.0.0.1:0' }, sni: { '*': identity }, alpn }
   )
 
   t.teardown(() => server.destroy())
 
-  const first = await quic.connect(server.address, { ca: [cert] })
+  const first = await quic.connect(server.address, { ca: [cert], alpn })
 
   const ticket = await new Promise((resolve) => first.once('sessionticket', resolve))
 
   await first.close()
 
-  const second = await quic.connect(server.address, { ca: [cert], sessionTicket: ticket })
+  const second = await quic.connect(server.address, { ca: [cert], alpn, sessionTicket: ticket })
 
   t.teardown(() => second.destroy())
 
@@ -328,6 +331,182 @@ test('endpoint close waits for sessions', async (t) => {
   t.is(server.destroyed, true)
 })
 
+const http3 = { alpn: 'h3' }
+
+const request = {
+  ':method': 'POST',
+  ':scheme': 'https',
+  ':authority': 'localhost',
+  ':path': '/echo'
+}
+
+test('http3 request and response with trailers', async (t) => {
+  const { session } = await pair(
+    t,
+    (session) => {
+      session.on('stream', async (stream) => {
+        const body = await readAll(stream)
+
+        stream.pendingTrailers = { 'x-path': stream.headers[':path'] }
+        stream.sendHeaders({ ':status': '200', 'content-type': 'text/plain' })
+        stream.end(body)
+      })
+    },
+    http3,
+    http3
+  )
+
+  const stream = await session.createBidirectionalStream()
+
+  stream.sendHeaders(request)
+  stream.end('hello')
+
+  const headers = new Promise((resolve) => stream.once('headers', resolve))
+  const trailers = new Promise((resolve) => stream.once('trailers', resolve))
+
+  t.is((await collect(stream)).toString(), 'hello')
+  t.is((await headers)[':status'], '200')
+  t.is(stream.headers['content-type'], 'text/plain')
+  t.alike({ ...(await trailers) }, { 'x-path': '/echo' })
+})
+
+test('http3 informational headers and a response without body', async (t) => {
+  const { session } = await pair(
+    t,
+    (session) => {
+      session.on('stream', (stream) => {
+        stream.sendInformationalHeaders({ ':status': '103', link: '</style.css>' })
+        stream.sendHeaders({ ':status': '204' }, { terminal: true })
+      })
+    },
+    http3,
+    http3
+  )
+
+  const stream = await session.createBidirectionalStream()
+
+  stream.sendHeaders({ ...request, ':method': 'GET' }, { terminal: true })
+
+  const info = new Promise((resolve) => stream.once('info', resolve))
+
+  t.is((await collect(stream)).byteLength, 0)
+  t.is((await info).link, '</style.css>')
+  t.is(stream.headers[':status'], '204')
+})
+
+test('http3 trailers asked for by wanttrailers', async (t) => {
+  t.plan(2)
+
+  const { session } = await pair(
+    t,
+    (session) => {
+      session.on('stream', (stream) => {
+        stream.on('trailers', (trailers) => t.is(trailers['x-checksum'], 'abc'))
+
+        readAll(stream).then((body) => {
+          t.is(body.toString(), 'body')
+
+          stream.sendHeaders({ ':status': '200' }, { terminal: true })
+        })
+      })
+    },
+    http3,
+    http3
+  )
+
+  const stream = await session.createBidirectionalStream()
+
+  stream.on('wanttrailers', () => stream.sendTrailers({ 'x-checksum': 'abc' }))
+
+  stream.sendHeaders(request)
+  stream.end('body')
+  stream.resume()
+})
+
+test('http3 repeated headers and header limits', async (t) => {
+  t.plan(2)
+
+  const { session } = await pair(
+    t,
+    (session) => {
+      session.on('stream', (stream) => {
+        t.alike(stream.headers.cookie, ['a=1', 'b=2'])
+        t.is(Object.keys(stream.headers).length, 6, 'fields beyond the limit are dropped')
+
+        stream.sendHeaders({ ':status': '200' }, { terminal: true })
+      })
+    },
+    { ...http3, application: { maxHeaderPairs: 7 } },
+    http3
+  )
+
+  const stream = await session.createBidirectionalStream()
+
+  stream.sendHeaders({ ...request, cookie: ['a=1', 'b=2'], 'x-dropped': 'yes' }, { terminal: true })
+
+  stream.resume()
+})
+
+test('http3 close sends goaway', async (t) => {
+  t.plan(2)
+
+  const { session } = await pair(
+    t,
+    async (session) => {
+      await session.opened
+
+      session.close()
+    },
+    http3,
+    http3
+  )
+
+  session.on('goaway', (id) => t.is(typeof id, 'bigint'))
+
+  await t.execution(session.closed)
+})
+
+test('http3 refuses unidirectional streams', async (t) => {
+  const { session } = await pair(t, null, http3, http3)
+
+  await session.opened
+
+  await t.exception(session.createUnidirectionalStream(), /NOT_SUPPORTED/)
+})
+
+test('http3 request as early data', async (t) => {
+  const server = await quic.listen(
+    (session) => {
+      session.on('stream', (stream) => {
+        stream.sendHeaders({ ':status': '200' })
+        stream.end(stream.early ? 'early' : 'late')
+      })
+    },
+    { endpoint: { address: '127.0.0.1:0' }, sni: { '*': identity } }
+  )
+
+  t.teardown(() => server.destroy())
+
+  const first = await quic.connect(server.address, { ca: [cert] })
+
+  const ticket = await new Promise((resolve) => first.once('sessionticket', resolve))
+
+  await first.close()
+
+  const second = await quic.connect(server.address, { ca: [cert], sessionTicket: ticket })
+
+  t.teardown(() => second.destroy())
+
+  const stream = await second.createBidirectionalStream()
+
+  t.is(stream.pending, false, 'opened during early data')
+
+  stream.sendHeaders({ ...request, ':method': 'GET' }, { terminal: true })
+
+  t.is((await collect(stream)).toString(), 'early')
+  t.is((await second.opened).earlyDataAccepted, true)
+})
+
 async function pair(t, onsession = null, serverOpts = {}, clientOpts = {}) {
   const server = await quic.listen(
     (session) => {
@@ -338,13 +517,14 @@ async function pair(t, onsession = null, serverOpts = {}, clientOpts = {}) {
     {
       endpoint: { address: '127.0.0.1:0' },
       sni: { '*': identity },
+      alpn,
       ...serverOpts
     }
   )
 
   t.teardown(() => server.destroy())
 
-  const session = await quic.connect(server.address, { ca: [cert], ...clientOpts })
+  const session = await quic.connect(server.address, { ca: [cert], alpn, ...clientOpts })
 
   t.teardown(() => session.destroy())
 
@@ -357,6 +537,19 @@ async function collect(stream) {
   for await (const chunk of stream) chunks.push(chunk)
 
   return Buffer.concat(chunks)
+}
+
+// Read until the end, unlike async iteration, which waits for both sides to
+// finish.
+function readAll(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+
+    stream
+      .on('data', (chunk) => chunks.push(chunk))
+      .on('end', () => resolve(Buffer.concat(chunks)))
+      .on('error', reject)
+  })
 }
 
 function failure(stream) {

@@ -1,0 +1,15 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b34db69..304105a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -68,7 +68,9 @@ foreach(_build_type "Release" "MinSizeRel" "RelWithDebInfo")
+ endforeach()
+ 
+ enable_testing()
+-add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})
++if(NOT TARGET check)
++  add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})
++endif()
+ 
+ # Checks for header files.
+ include(CheckIncludeFile)

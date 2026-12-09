@@ -29,6 +29,9 @@ enum {
   bare_quic_event_session_ticket = 11,
   bare_quic_event_keylog = 12,
   bare_quic_event_streams_available = 13,
+  bare_quic_event_stream_headers = 14,
+  bare_quic_event_stream_want_trailers = 15,
+  bare_quic_event_goaway = 16,
 };
 
 enum {
@@ -39,6 +42,21 @@ enum {
 
 enum {
   bare_quic_datagram_early = 1 << 0,
+};
+
+enum {
+  bare_quic_headers_trailers = 1 << 0,
+};
+
+enum {
+  bare_quic_headers_initial = 0,
+  bare_quic_headers_informational = 1,
+  bare_quic_headers_trailing = 2,
+};
+
+enum {
+  bare_quic_write_end = 1 << 0,
+  bare_quic_write_trailers = 1 << 1,
 };
 
 typedef struct {
@@ -66,6 +84,13 @@ typedef struct {
   uint64_t max_window;
   uint64_t max_stream_window;
   uint64_t initial_rtt;
+  uint64_t max_header_pairs;
+  uint64_t max_header_length;
+  uint64_t max_field_section_size;
+  uint64_t qpack_max_dtable_capacity;
+  uint64_t qpack_encoder_max_dtable_capacity;
+  uint64_t qpack_blocked_streams;
+  uint64_t enable_connect_protocol;
 } bare_quic_config_t;
 
 typedef struct {
@@ -141,8 +166,10 @@ int
 bare_quic_endpoint_listen(bare_quic_handle_t *handle, const bare_quic_config_t *config, SSL_CTX *tls, bool validate_address, uint64_t token_expiration);
 
 // Start a session with `peer`, taking ownership of `tls` even when this fails.
+// Set `http3` if `tls` offers only the `h3` protocol, so that the session
+// speaks HTTP/3 once it can.
 int
-bare_quic_endpoint_connect(bare_quic_handle_t *handle, const bare_quic_config_t *config, SSL *tls, const struct sockaddr *peer, const uint8_t *ticket, size_t ticket_len, uint32_t *session);
+bare_quic_endpoint_connect(bare_quic_handle_t *handle, const bare_quic_config_t *config, SSL *tls, const struct sockaddr *peer, const uint8_t *ticket, size_t ticket_len, bool http3, uint32_t *session);
 
 void
 bare_quic_endpoint_recv(bare_quic_handle_t *handle, const uint8_t *data, size_t len, const struct sockaddr *from);
@@ -178,11 +205,28 @@ bare_quic_session_close(bare_quic_handle_t *handle, uint32_t session, bool app, 
 int
 bare_quic_session_open_stream(bare_quic_handle_t *handle, uint32_t session, bool bidi, uint64_t *stream);
 
+// Start a graceful shutdown of an HTTP/3 session by sending GOAWAY.
+int
+bare_quic_session_shutdown(bare_quic_handle_t *handle, uint32_t session);
+
 // Queue `chunks` for sending and return the number of bytes that are still
 // waiting for flow control credit, or a negative status if the stream no
-// longer accepts data.
+// longer accepts data. With `bare_quic_write_trailers`, the end of an HTTP/3
+// body waits for trailers, which `bare_quic_event_stream_want_trailers` asks
+// for.
 int64_t
-bare_quic_stream_write(bare_quic_handle_t *handle, uint32_t session, uint64_t stream, const bare_quic_bytes_t *chunks, size_t len, bool end);
+bare_quic_stream_write(bare_quic_handle_t *handle, uint32_t session, uint64_t stream, const bare_quic_bytes_t *chunks, size_t len, uint32_t flags);
+
+// Send a header block on an HTTP/3 stream. `fields` holds the names and values
+// in turn, each prefixed by its length as a big-endian 32-bit integer, which is
+// also how `bare_quic_event_stream_headers` carries them. Initial headers that
+// are `terminal` end the stream.
+int
+bare_quic_stream_send_headers(bare_quic_handle_t *handle, uint32_t session, uint64_t stream, int kind, const uint8_t *fields, size_t len, bool terminal);
+
+// Set the priority of an HTTP/3 stream, as an urgency from 0 to 7.
+int
+bare_quic_stream_set_priority(bare_quic_handle_t *handle, uint32_t session, uint64_t stream, uint32_t urgency, bool incremental);
 
 // The number of bytes that can be read, or a negative status if the stream is
 // done reading.

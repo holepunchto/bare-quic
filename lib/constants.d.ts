@@ -12,6 +12,13 @@ declare const constants: {
   }
   event: Record<string, number>
   flags: Record<string, number>
+  headers: Record<string, number>
+  /** The urgency of each priority level of HTTP/3 streams. */
+  priority: {
+    high: 0
+    default: 3
+    low: 7
+  }
   bind: {
     IPV6ONLY: number
     REUSEADDR: number
@@ -28,6 +35,10 @@ declare const constants: {
   NO_ERROR: bigint
   /** The error code sent when a stream or session is destroyed with an arbitrary error. */
   INTERNAL_ERROR: bigint
+  /** The error code of a graceful close in HTTP/3. */
+  H3_NO_ERROR: bigint
+  /** The error code sent when an HTTP/3 stream or session is destroyed with an arbitrary error. */
+  H3_INTERNAL_ERROR: bigint
 }
 
 export = constants

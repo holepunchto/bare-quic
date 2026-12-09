@@ -66,6 +66,38 @@ export interface QUICRemoteTransportParams {
   disableActiveMigration: boolean
 }
 
+/** Options for HTTP/3, which a session speaks when it negotiates `h3`. */
+export interface QUICApplicationOptions {
+  /** The number of fields of a received header block to keep. Defaults to `128`. */
+  maxHeaderPairs?: number | bigint
+  /** The bytes of names and values of a received header block to keep. Defaults to `8192`. */
+  maxHeaderLength?: number | bigint
+  /** The size of header block to accept, sent to the peer, or `0` for no limit. Defaults to `0`. */
+  maxFieldSectionSize?: number | bigint
+  /** The size of the dynamic table of the QPACK decoder. Defaults to `4096`. */
+  qpackMaxDTableCapacity?: number | bigint
+  /** The largest dynamic table for the QPACK encoder to use. Defaults to `4096`. */
+  qpackEncoderMaxDTableCapacity?: number | bigint
+  /** The number of streams that may wait on the dynamic table. Defaults to `100`. */
+  qpackBlockedStreams?: number | bigint
+  /** Whether to allow extended CONNECT, as of RFC 8441. Defaults to `false`. */
+  enableConnectProtocol?: boolean
+}
+
+/** A header block, with lowercase names and arrays for repeated fields. */
+export type QUICHeaders = Record<string, string | number | (string | number)[]>
+
+/** A received header block, which has no prototype. */
+export type QUICIncomingHeaders = Record<string, string | string[]>
+
+/** The priority of an HTTP/3 stream. */
+export interface QUICStreamPriority {
+  /** Defaults to `'default'`. */
+  level?: 'high' | 'default' | 'low'
+  /** Whether the stream may share bandwidth with others of its level. Defaults to `false`. */
+  incremental?: boolean
+}
+
 /** A certificate chain and private key. */
 export interface QUICIdentity {
   /** The certificate chain, leaf first. */
@@ -109,6 +141,8 @@ export interface QUICSessionOptions {
   endpoint?: QUICEndpoint | QUICEndpointOptions
   /** The transport parameters to send to the peer. */
   transportParams?: QUICTransportParams
+  /** Options for HTTP/3. */
+  application?: QUICApplicationOptions
   /** The QUIC version. Defaults to `1`. */
   version?: number
   /** The congestion control algorithm. Defaults to `'cubic'`. */
@@ -138,7 +172,7 @@ export interface QUICSessionOptions {
 
 /** Options for `connect()`. */
 export interface QUICConnectOptions extends QUICSessionOptions {
-  /** The application protocol to negotiate. Defaults to `'h3'`. */
+  /** The application protocol to negotiate. Defaults to `'h3'`, which speaks HTTP/3. */
   alpn?: string
   /**
    * The host name to send as SNI and verify the server certificate against; IP literals are
@@ -166,7 +200,10 @@ export interface QUICConnectOptions extends QUICSessionOptions {
 
 /** Options for `listen()`. */
 export interface QUICListenOptions extends QUICSessionOptions {
-  /** The application protocols to accept, in order of preference. Defaults to `['h3']`. */
+  /**
+   * The application protocols to accept, in order of preference. Sessions that negotiate `'h3'`
+   * speak HTTP/3. Defaults to `['h3']`.
+   */
   alpn?: string | string[]
   /**
    * The identities of the server by host name. The identity at `'*'` is used when the client sends
@@ -246,13 +283,30 @@ export interface QUICStreamOptions {
 }
 
 /** Events emitted by a `QUICStream`. */
-export interface QUICStreamEvents extends DuplexEvents {}
+export interface QUICStreamEvents extends DuplexEvents {
+  /** Emitted with the initial headers of an HTTP/3 request or response. */
+  headers: [headers: QUICIncomingHeaders]
+  /** Emitted with an informational response, one with a 1xx status, before the headers. */
+  info: [headers: QUICIncomingHeaders]
+  /** Emitted with the trailers of an HTTP/3 body. */
+  trailers: [trailers: QUICIncomingHeaders]
+  /**
+   * Emitted when the body has been sent and trailers may follow with `sendTrailers()`. Only
+   * emitted if there is a listener when the stream ends and `pendingTrailers` is not set.
+   */
+  wanttrailers: []
+}
 
 /**
  * A stream of a session. Destroying the stream aborts the directions that have not finished; the
  * code sent to the peer is the `errorCode` of an error from `errors.STREAM_ABORTED()`, or
- * `INTERNAL_ERROR` for any other error. A reset from the peer destroys the stream with a
- * `STREAM_RESET` error, and a request from the peer to stop sending with a `STREAM_STOPPED` error.
+ * `INTERNAL_ERROR`, `H3_INTERNAL_ERROR` for HTTP/3, for any other error. A reset from the peer
+ * destroys the stream with a `STREAM_RESET` error, and a request from the peer to stop sending with
+ * a `STREAM_STOPPED` error.
+ *
+ * In an HTTP/3 session, the data of a stream is the body of a request or response, which follows
+ * the headers sent with `sendHeaders()`. The header methods throw `NOT_SUPPORTED` in other
+ * sessions.
  */
 export interface QUICStream<M extends QUICStreamEvents = QUICStreamEvents> extends Duplex<M> {
   /** The ID of the stream, or `null` while it is pending. */
@@ -263,6 +317,29 @@ export interface QUICStream<M extends QUICStreamEvents = QUICStreamEvents> exten
   /** Whether the stream was opened before the handshake completed, as early data. */
   readonly early: boolean
   readonly session: QUICSession
+  /** The initial headers received, once they have arrived. */
+  readonly headers: QUICIncomingHeaders | undefined
+  /** Trailers to send once the body ends, in place of a `'wanttrailers'` event. */
+  pendingTrailers: QUICHeaders | null
+  readonly priority: Required<QUICStreamPriority>
+
+  /**
+   * Send the initial headers of a request or response. Writes are held until they are sent.
+   * @param opts - Set `terminal` to end the stream without a body. Defaults to `false`.
+   */
+  sendHeaders(headers: QUICHeaders, opts?: { terminal?: boolean }): boolean
+
+  /** Send an informational response, one with a 1xx status, before the headers. Servers only. */
+  sendInformationalHeaders(headers: QUICHeaders): boolean
+
+  /** Send trailers after the body, which ends the stream once the body has been sent. */
+  sendTrailers(headers: QUICHeaders): boolean
+
+  /**
+   * Set the priority of the stream, as of RFC 9218. Clients send it with their headers, or update
+   * it once they are sent.
+   */
+  setPriority(opts?: QUICStreamPriority): void
 
   /** Stop sending and have the peer discard what is in flight. */
   resetStream(code?: number | bigint): void
@@ -284,6 +361,11 @@ export interface QUICSessionEvents {
   sessionticket: [ticket: Buffer]
   /** Emitted with a line of TLS secrets in NSS key log format, if `keylog` is set. */
   keylog: [line: Buffer]
+  /**
+   * Emitted when the HTTP/3 peer starts to shut down, with the ID of the first stream that it will
+   * not process.
+   */
+  goaway: [id: bigint]
   /**
    * Emitted when the session fails. Server sessions that fail before their handshake completes
    * report the failure only through `opened`.
@@ -311,6 +393,8 @@ export interface QUICSession extends EventEmitter<QUICSessionEvents> {
   readonly peerCertificate: Buffer | undefined
   /** The key exchange group agreed in the handshake. */
   readonly ephemeralKeyInfo: { type: 'ECDH'; name: string } | undefined
+  /** The options for HTTP/3 that the session was created with. */
+  readonly applicationOptions: Required<QUICApplicationOptions>
   /** The largest datagram the peer accepts, or `0` if it accepts none. */
   readonly maxDatagramSize: number
   /** The transport parameters of the peer, once known. */
@@ -324,7 +408,10 @@ export interface QUICSession extends EventEmitter<QUICSessionEvents> {
    */
   createBidirectionalStream(opts?: QUICStreamOptions): Promise<QUICStream>
 
-  /** Open a stream for sending only. Pending like `createBidirectionalStream()`. */
+  /**
+   * Open a stream for sending only. Pending like `createBidirectionalStream()`. HTTP/3 sessions
+   * reserve these streams for themselves and throw `NOT_SUPPORTED`.
+   */
   createUnidirectionalStream(opts?: QUICStreamOptions): Promise<QUICStream>
 
   /** Send an unreliable datagram. Returns whether it was queued. */
@@ -333,14 +420,16 @@ export interface QUICSession extends EventEmitter<QUICSessionEvents> {
 
   /**
    * Close gracefully: refuse new streams, and close once the streams that are open have finished.
-   * @param opts - The code sent to the peer is an application error code by default.
+   * HTTP/3 sessions send GOAWAY first.
+   * @param opts - The code sent to the peer is an application error code by default, which is
+   * `H3_NO_ERROR` for HTTP/3.
    */
   close(opts?: QUICCloseOptions): Promise<void>
 
   /**
    * Close at once, destroying all streams with `err`.
    * @param opts - The code sent to the peer defaults to that of `err`, as for streams, and is a
-   * transport error code by default.
+   * transport error code by default, or an application error code for HTTP/3.
    */
   destroy(err?: Error | null, opts?: QUICCloseOptions): void
 
