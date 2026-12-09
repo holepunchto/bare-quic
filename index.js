@@ -60,3 +60,5 @@ exports.listen = async function listen(onsession, opts = {}) {
 exports.listEndpoints = function listEndpoints() {
   return QUICEndpoint.list()
 }
+
+exports.isIP = address.isIP

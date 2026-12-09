@@ -524,3 +524,6 @@ export function listen(opts: QUICListenOptions): Promise<QUICEndpoint>
 
 /** Get the endpoints that are open. */
 export function listEndpoints(): QUICEndpoint[]
+
+/** The family of `host`, `4` or `6`, or `0` if it is not an IP address. */
+export function isIP(host: string): 4 | 6 | 0

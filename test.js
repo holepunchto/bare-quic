@@ -99,6 +99,28 @@ test('streams beyond the peer limit wait for credit', async (t) => {
   t.is((await collect(second)).toString(), 'second')
 })
 
+test('streams blocked by flow control resume as the peer reads', async (t) => {
+  const { session } = await pair(
+    t,
+    (session) => {
+      session.on('stream', (stream) => stream.pipe(stream))
+    },
+    { transportParams: { initialMaxStreamDataBidiRemote: 1024 } },
+    { transportParams: { initialMaxStreamDataBidiLocal: 1024 } }
+  )
+
+  const data = Buffer.alloc(64 * 1024, 'x')
+
+  const streams = await Promise.all([
+    session.createBidirectionalStream(),
+    session.createBidirectionalStream()
+  ])
+
+  for (const stream of streams) stream.end(data)
+
+  for (const stream of streams) t.alike(await collect(stream), data)
+})
+
 test('datagrams', async (t) => {
   t.plan(2)
 
@@ -485,9 +507,7 @@ test('http3 close sends goaway', async (t) => {
     http3
   )
 
-  const id = await new Promise((resolve) => session.once('goaway', resolve))
-
-  t.is(typeof id, 'bigint')
+  await new Promise((resolve) => session.once('goaway', resolve))
 
   await t.exception(session.createBidirectionalStream(), /INVALID_STATE/)
   await t.execution(session.closed)

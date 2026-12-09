@@ -623,26 +623,15 @@ bare_quic__create_ssl(js_env_t *env, bare_quic_tls_t *tls, const bare_quic_tls_o
   err = bare_quic_configure_tls(ssl, options->server);
   assert(err == 0);
 
-  if (options->groups) {
-    bare_quic_string_buffer_t groups_buffer;
-    char *groups = bare_quic__get_string(env, options->groups, groups_buffer, NULL);
-    if (groups == NULL) goto err;
+  bare_quic_string_buffer_t groups_buffer;
+  char *groups = bare_quic__get_string(env, options->groups, groups_buffer, NULL);
+  if (groups == NULL) goto err;
 
-    err = SSL_CTX_set1_groups_list(ssl, groups);
+  err = SSL_CTX_set1_groups_list(ssl, groups);
 
-    bare_quic__free_string(groups, groups_buffer);
+  bare_quic__free_string(groups, groups_buffer);
 
-    if (err != 1) goto err;
-  } else {
-    static const uint16_t groups[] = {
-      SSL_GROUP_X25519_MLKEM768,
-      SSL_GROUP_X25519,
-      SSL_GROUP_SECP256R1,
-      SSL_GROUP_SECP384R1,
-    };
-
-    if (SSL_CTX_set1_group_ids(ssl, groups, sizeof(groups) / sizeof(groups[0])) != 1) goto err;
-  }
+  if (err != 1) goto err;
 
   if (options->ca) {
     X509_STORE *store = SSL_CTX_get_cert_store(ssl);
@@ -751,7 +740,7 @@ bare_quic__get_tls_options(js_env_t *env, js_value_t **argv, bool server) {
     .early_data = bare_quic__get_bool(env, argv[1]),
     .keylog = bare_quic__get_bool(env, argv[2]),
     .ca = bare_quic__is_undefined(env, argv[3]) ? NULL : argv[3],
-    .groups = bare_quic__is_undefined(env, argv[4]) ? NULL : argv[4],
+    .groups = argv[4],
   };
 }
 
