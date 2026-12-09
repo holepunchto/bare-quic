@@ -1,7 +1,7 @@
 {
   "name": "bare-quic",
   "version": "0.0.0",
-  "description": "QUIC library for JavaScript",
+  "description": "QUIC library for Bare",
   "exports": {
     ".": {
       "types": "./index.d.ts",
