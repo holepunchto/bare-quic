@@ -423,6 +423,32 @@ test('http3 trailers asked for by wanttrailers', async (t) => {
   stream.resume()
 })
 
+test('http3 wanttrailers once the request was read', async (t) => {
+  const { session } = await pair(
+    t,
+    (session) => {
+      session.on('stream', async (stream) => {
+        await readAll(stream)
+
+        stream.on('wanttrailers', () => stream.sendTrailers({ 'x-checksum': 'abc' }))
+        stream.sendHeaders({ ':status': '200' })
+        stream.end('body')
+      })
+    },
+    http3,
+    http3
+  )
+
+  const stream = await session.createBidirectionalStream()
+
+  stream.sendHeaders(request, { terminal: true })
+
+  const trailers = new Promise((resolve) => stream.once('trailers', resolve))
+
+  t.is((await collect(stream)).toString(), 'body')
+  t.is((await trailers)['x-checksum'], 'abc')
+})
+
 test('http3 repeated headers and header limits', async (t) => {
   t.plan(2)
 
