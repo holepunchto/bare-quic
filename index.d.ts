@@ -99,6 +99,15 @@ export interface QUICStreamPriority {
 }
 
 /** A certificate chain and private key. */
+/** The HTTP/3 settings of a peer. */
+export interface QUICApplicationSettings {
+  maxFieldSectionSize: bigint
+  qpackMaxDTableCapacity: bigint
+  qpackBlockedStreams: bigint
+  enableConnectProtocol: boolean
+  enableDatagrams: boolean
+}
+
 export interface QUICIdentity {
   /** The certificate chain, leaf first. */
   certs: QUICCredential | QUICCredential[]
@@ -314,13 +323,20 @@ export interface QUICStream<M extends QUICStreamEvents = QUICStreamEvents> exten
   /** Whether the stream waits for the peer to allow more streams. */
   readonly pending: boolean
   readonly direction: 'bidi' | 'uni'
-  /** Whether the stream was opened before the handshake completed, as early data. */
+  /**
+   * Whether the stream was opened before the handshake completed, as early data. If the server
+   * rejects the early data, the stream is sent again under a new `id` and this turns `false`.
+   */
   readonly early: boolean
   readonly session: QUICSession
   /** The initial headers received, once they have arrived. */
   readonly headers: QUICIncomingHeaders | undefined
   /** Trailers to send once the body ends, in place of a `'wanttrailers'` event. */
   pendingTrailers: QUICHeaders | null
+  /**
+   * The priority of the stream. On servers, this is the priority the client asked for, unless the
+   * server set one.
+   */
   readonly priority: Required<QUICStreamPriority>
 
   /**
@@ -363,9 +379,12 @@ export interface QUICSessionEvents {
   keylog: [line: Buffer]
   /**
    * Emitted when the HTTP/3 peer starts to shut down, with the ID of the first stream that it will
-   * not process.
+   * not process. A graceful close sends a notice first and the final GOAWAY a couple of round trips
+   * later, so this may be emitted twice. Clients cannot open streams after it.
    */
   goaway: [id: bigint]
+  /** Emitted with the HTTP/3 settings of the peer, once they arrive. */
+  application: [settings: QUICApplicationSettings]
   /**
    * Emitted when the session fails. Server sessions that fail before their handshake completes
    * report the failure only through `opened`.

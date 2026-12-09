@@ -1913,6 +1913,44 @@ bare_quic_stream_set_priority_js(js_env_t *env, js_callback_info_t *info) {
   return NULL;
 }
 
+// streamPriority(handle, session, stream) returns the urgency, with the
+// incremental flag as bit 3, or null if the stream has none.
+static js_value_t *
+bare_quic_stream_priority_js(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 3;
+  js_value_t *argv[3];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  js_value_t *result;
+  err = js_get_null(env, &result);
+  assert(err == 0);
+
+  bare_quic_endpoint_t *endpoint = bare_quic__get_live_endpoint(env, argv[0]);
+  if (endpoint == NULL) return result;
+
+  uint32_t urgency;
+  bool incremental;
+
+  err = bare_quic_stream_get_priority(
+    endpoint->quic,
+    bare_quic__get_uint32(env, argv[1]),
+    bare_quic__get_uint64(env, argv[2]),
+    &urgency,
+    &incremental
+  );
+
+  if (err < 0) return result;
+
+  err = js_create_uint32(env, urgency | (incremental ? 8 : 0), &result);
+  assert(err == 0);
+
+  return result;
+}
+
 // streamShutdown(handle, session, stream, read, code)
 static js_value_t *
 bare_quic_stream_shutdown_js(js_env_t *env, js_callback_info_t *info) {
@@ -2235,6 +2273,7 @@ bare_quic_exports(js_env_t *env, js_value_t *exports) {
   V("streamShutdown", bare_quic_stream_shutdown_js)
   V("streamSendHeaders", bare_quic_stream_send_headers_js)
   V("streamSetPriority", bare_quic_stream_set_priority_js)
+  V("streamPriority", bare_quic_stream_priority_js)
   V("sendDatagram", bare_quic_send_datagram)
   V("sessionInfo", bare_quic_session_info_js)
   V("sessionStats", bare_quic_session_stats_js)

@@ -474,8 +474,6 @@ test('http3 repeated headers and header limits', async (t) => {
 })
 
 test('http3 close sends goaway', async (t) => {
-  t.plan(2)
-
   const { session } = await pair(
     t,
     async (session) => {
@@ -487,8 +485,11 @@ test('http3 close sends goaway', async (t) => {
     http3
   )
 
-  session.on('goaway', (id) => t.is(typeof id, 'bigint'))
+  const id = await new Promise((resolve) => session.once('goaway', resolve))
 
+  t.is(typeof id, 'bigint')
+
+  await t.exception(session.createBidirectionalStream(), /INVALID_STATE/)
   await t.execution(session.closed)
 })
 
@@ -531,6 +532,83 @@ test('http3 request as early data', async (t) => {
 
   t.is((await collect(stream)).toString(), 'early')
   t.is((await second.opened).earlyDataAccepted, true)
+})
+
+test('http3 settings of the peer', async (t) => {
+  const { session } = await pair(
+    t,
+    null,
+    { ...http3, application: { qpackBlockedStreams: 7 } },
+    http3
+  )
+
+  const settings = await new Promise((resolve) => session.once('application', resolve))
+
+  t.is(settings.qpackBlockedStreams, 7n)
+  t.is(settings.enableConnectProtocol, false)
+})
+
+test('http3 server sees the priority the client asked for', async (t) => {
+  t.plan(1)
+
+  const { session } = await pair(
+    t,
+    (session) => {
+      session.on('stream', (stream) => {
+        t.alike(stream.priority, { level: 'high', incremental: true })
+
+        stream.sendHeaders({ ':status': '204' }, { terminal: true })
+      })
+    },
+    http3,
+    http3
+  )
+
+  const stream = await session.createBidirectionalStream()
+
+  stream.setPriority({ level: 'high', incremental: true })
+  stream.sendHeaders(request, { terminal: true })
+  stream.resume()
+})
+
+test('http3 request rejected as early data is sent again', async (t) => {
+  const onsession = (session) => {
+    session.on('stream', async (stream) => {
+      const body = await readAll(stream)
+
+      stream.sendHeaders({ ':status': '200' })
+      stream.end(`${stream.early ? 'early' : 'late'} ${body}`)
+    })
+  }
+
+  const opts = { endpoint: { address: '127.0.0.1:0' }, sni: { '*': identity } }
+
+  const first = await quic.listen(onsession, opts)
+  const second = await quic.listen(onsession, opts)
+
+  t.teardown(() => first.destroy())
+  t.teardown(() => second.destroy())
+
+  const resumed = await quic.connect(first.address, { ca: [cert] })
+
+  const ticket = await new Promise((resolve) => resumed.once('sessionticket', resolve))
+
+  await resumed.close()
+
+  // The ticket of another server cannot be used, so the early data is rejected.
+  const session = await quic.connect(second.address, { ca: [cert], sessionTicket: ticket })
+
+  t.teardown(() => session.destroy())
+
+  const stream = await session.createBidirectionalStream()
+
+  t.ok(stream.early, 'opened as early data')
+
+  stream.sendHeaders(request)
+  stream.end('body')
+
+  t.is((await collect(stream)).toString(), 'late body')
+  t.is((await session.opened).earlyDataAccepted, false)
 })
 
 async function pair(t, onsession = null, serverOpts = {}, clientOpts = {}) {

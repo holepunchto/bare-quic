@@ -120,6 +120,16 @@ struct bare_quic_stream_s {
   // initial headers are sent.
   bool body;
   bool want_trailers;
+
+  // Set for a stream sent as early data that the server rejected, until it is
+  // opened again with the same data.
+  bool rejected;
+
+  // The request headers of a stream sent as early data, kept to send them again
+  // if the server rejects it.
+  uint8_t *replay;
+  size_t replay_len;
+  bool replay_terminal;
 };
 
 struct bare_quic_datagram_s {
@@ -183,6 +193,10 @@ struct bare_quic_session_s {
 
   bool close_requested;
   bool close_flush;
+
+  // When to follow the GOAWAY notice of a graceful close with the final one.
+  uint64_t shutdown_at;
+  bool h3_shutdown;
   ngtcp2_ccerr error;
   uint8_t *reason;
 
@@ -568,6 +582,7 @@ bare_quic__stream_destroy(bare_quic_session_t *session, bare_quic_stream_t *stre
   bare_quic__stream_free_output(stream);
 
   free(stream->in);
+  free(stream->replay);
   CBB_cleanup(&stream->fields);
   free(stream);
 }
@@ -845,8 +860,11 @@ bare_quic__session_find(const bare_quic_handle_t *handle, uint32_t id) {
 static uint64_t
 bare_quic__session_expiry(const bare_quic_session_t *session) {
   switch (session->state) {
-  case bare_quic_state_open:
-    return ngtcp2_conn_get_expiry2(session->conn);
+  case bare_quic_state_open: {
+    uint64_t expiry = ngtcp2_conn_get_expiry2(session->conn);
+
+    return session->shutdown_at && session->shutdown_at < expiry ? session->shutdown_at : expiry;
+  }
   case bare_quic_state_closed:
     return 0;
   default:
@@ -939,6 +957,23 @@ bare_quic__session_fail_http3(bare_quic_session_t *session, int rv) {
   }
 
   return NGTCP2_ERR_CALLBACK_FAILURE;
+}
+
+// Send the final GOAWAY, after which the session refuses new streams of the
+// peer.
+static void
+bare_quic__session_shutdown_now(bare_quic_session_t *session) {
+  session->shutdown_at = 0;
+
+  if (session->h3 == NULL || session->h3_shutdown) return;
+
+  session->h3_shutdown = true;
+
+  int rv = nghttp3_conn_shutdown(session->h3);
+
+  if (rv != 0) bare_quic__session_fail_http3(session, rv);
+
+  bare_quic__session_wake(session);
 }
 
 static void
@@ -1267,6 +1302,70 @@ bare_quic__on_http3_read_data(nghttp3_conn *conn, int64_t id, nghttp3_vec *vecs,
   return (nghttp3_ssize) vecs_len;
 }
 
+static int
+bare_quic__on_http3_recv_settings(nghttp3_conn *conn, const nghttp3_proto_settings *settings, void *user_data) {
+  bare_quic_session_t *session = user_data;
+
+  uint64_t values[5] = {
+    settings->max_field_section_size,
+    settings->qpack_max_dtable_capacity,
+    settings->qpack_blocked_streams,
+    settings->enable_connect_protocol,
+    settings->h3_datagram,
+  };
+
+  bare_quic__emit(session->endpoint, bare_quic_event_settings, session->id, 0, 0, 0, (const uint8_t *) values, sizeof(values));
+
+  return 0;
+}
+
+static int
+bare_quic__stream_keep(bare_quic_stream_t *stream, const uint8_t *fields, size_t len, bool terminal) {
+  uint8_t *replay = malloc(len == 0 ? 1 : len);
+
+  if (replay == NULL) return -1;
+
+  memcpy(replay, fields, len);
+
+  free(stream->replay);
+
+  stream->replay = replay;
+  stream->replay_len = len;
+  stream->replay_terminal = terminal;
+
+  return 0;
+}
+
+// Submit the initial headers of `stream`, with its body unless `terminal`.
+static int
+bare_quic__stream_submit(bare_quic_session_t *session, bare_quic_stream_t *stream, const uint8_t *fields, size_t len, bool terminal) {
+  size_t count;
+  nghttp3_nv *nva = bare_quic__fields_decode(fields, len, &count);
+
+  if (nva == NULL) return -1;
+
+  static const nghttp3_data_reader reader = {bare_quic__on_http3_read_data};
+
+  const nghttp3_data_reader *body = terminal ? NULL : &reader;
+
+  int rv;
+
+  if (ngtcp2_conn_is_server2(session->conn)) {
+    rv = nghttp3_conn_submit_response(session->h3, stream->id, nva, count, body);
+  } else {
+    rv = nghttp3_conn_submit_request(session->h3, stream->id, nva, count, body, NULL);
+  }
+
+  free(nva);
+
+  if (rv != 0) return -1;
+
+  if (terminal) stream->end = stream->fin_sent = true;
+  else stream->body = true;
+
+  return 0;
+}
+
 // Start speaking HTTP/3 once the session can open the control and QPACK
 // streams that it needs.
 static int
@@ -1293,6 +1392,7 @@ bare_quic__session_start_http3(bare_quic_session_t *session) {
     .end_stream = bare_quic__on_http3_end_stream,
     .reset_stream = bare_quic__on_http3_reset_stream,
     .shutdown = bare_quic__on_http3_shutdown,
+    .recv_settings2 = bare_quic__on_http3_recv_settings,
     .rand = bare_quic__must_random,
   };
 
@@ -1507,6 +1607,110 @@ bare_quic__on_recv_stop_sending(ngtcp2_conn *conn, int64_t id, uint64_t code, vo
   return 0;
 }
 
+// Send everything queued on `stream` again, from the start, as none of it
+// reached the peer. The data stays queued as nothing of it was acknowledged.
+static void
+bare_quic__stream_rewind(bare_quic_session_t *session, bare_quic_stream_t *stream) {
+  bare_quic__list_remove(&session->ready, &stream->ready);
+  bare_quic__list_remove(&session->waiting, &stream->waiting);
+
+  stream->rejected = true;
+  stream->cursor = stream->head;
+  stream->cursor_offset = 0;
+  stream->sent = stream->base;
+  stream->fin_sent = false;
+  stream->body = false;
+}
+
+// ngtcp2 forgets the streams opened as early data when it is rejected, and HTTP/3
+// starts over once the handshake completes. The streams of this side are sent
+// again then, under new IDs, while those of the peer are reset.
+static int
+bare_quic__on_early_data_rejected(ngtcp2_conn *conn, void *user_data) {
+  bare_quic_session_t *session = user_data;
+
+  if (session->h3) {
+    nghttp3_conn_del(session->h3);
+
+    session->h3 = NULL;
+  }
+
+  bool server = ngtcp2_conn_is_server2(conn);
+
+  bare_quic_link_t *next;
+
+  for (bare_quic_link_t *link = session->streams.head; link; link = next) {
+    next = link->next;
+
+    bare_quic_stream_t *stream = bare_quic__entry(link, bare_quic_stream_t, link);
+
+    bool local = (stream->id & 0x1) == (server ? 1 : 0);
+
+    // A request whose headers were not kept cannot be sent again.
+    bool replayable = local && stream->acked == 0 && (!session->http3 || stream->replay || !stream->body);
+
+    if (replayable) {
+      bare_quic__stream_rewind(session, stream);
+    } else {
+      bare_quic__emit_stream(session, bare_quic_event_stream_reset, stream->id, 0);
+
+      bare_quic__stream_destroy(session, stream);
+    }
+  }
+
+  return 0;
+}
+
+// Open the streams that were rejected as early data again, as far as the
+// peer allows streams to be opened.
+static int
+bare_quic__session_reopen(bare_quic_session_t *session) {
+  if (session->http3 && session->h3 == NULL) return 0;
+
+  for (bare_quic_link_t *link = session->streams.head; link; link = link->next) {
+    bare_quic_stream_t *stream = bare_quic__entry(link, bare_quic_stream_t, link);
+
+    if (!stream->rejected) continue;
+
+    bool bidi = (stream->id & 0x2) == 0;
+
+    int64_t id;
+
+    int rv = bidi ? ngtcp2_conn_open_bidi_stream(session->conn, &id, stream) : ngtcp2_conn_open_uni_stream(session->conn, &id, stream);
+
+    if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) {
+      if (bidi) session->blocked_bidi = true;
+      else session->blocked_uni = true;
+
+      continue;
+    }
+
+    if (rv != 0) return -1;
+
+    int64_t previous = stream->id;
+
+    bare_quic__map_delete(&session->stream_ids, (const uint8_t *) &stream->id, sizeof(stream->id), stream);
+
+    if (bare_quic__stream_set_id(session, stream, id) < 0) return -1;
+
+    stream->rejected = false;
+
+    bare_quic__emit_stream(session, bare_quic_event_stream_reopened, previous, (uint64_t) id);
+
+    if (session->h3) {
+      if (stream->replay && bare_quic__stream_submit(session, stream, stream->replay, stream->replay_len, stream->replay_terminal) < 0) return -1;
+    } else if (bare_quic__stream_sendable(stream)) {
+      bare_quic__list_push(&session->ready, &stream->ready);
+    }
+
+    if (bare_quic__stream_pending(session, stream) > 0) bare_quic__list_push(&session->waiting, &stream->waiting);
+  }
+
+  bare_quic__session_wake(session);
+
+  return 0;
+}
+
 static void
 bare_quic__session_unblock(bare_quic_session_t *session, bool *blocked) {
   if (!*blocked) return;
@@ -1520,6 +1724,8 @@ static int
 bare_quic__on_extend_streams_bidi(ngtcp2_conn *conn, uint64_t max, void *user_data) {
   bare_quic_session_t *session = user_data;
 
+  if (bare_quic__session_reopen(session) < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+
   bare_quic__session_unblock(session, &session->blocked_bidi);
 
   return 0;
@@ -1528,6 +1734,8 @@ bare_quic__on_extend_streams_bidi(ngtcp2_conn *conn, uint64_t max, void *user_da
 static int
 bare_quic__on_extend_streams_uni(ngtcp2_conn *conn, uint64_t max, void *user_data) {
   bare_quic_session_t *session = user_data;
+
+  if (bare_quic__session_reopen(session) < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
 
   bare_quic__session_unblock(session, &session->blocked_uni);
 
@@ -1580,35 +1788,20 @@ bare_quic__on_application_key(ngtcp2_conn *conn, ngtcp2_encryption_level level, 
 
 static int
 bare_quic__on_rx_key(ngtcp2_conn *conn, ngtcp2_encryption_level level, void *user_data) {
-  return ngtcp2_conn_is_server2(conn) ? 0 : bare_quic__on_application_key(conn, level, user_data);
+  if (ngtcp2_conn_is_server2(conn)) return 0;
+
+  int rv = bare_quic__on_application_key(conn, level, user_data);
+
+  if (rv != 0) return rv;
+
+  if (level == NGTCP2_ENCRYPTION_LEVEL_1RTT && bare_quic__session_reopen(user_data) < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+
+  return 0;
 }
 
 static int
 bare_quic__on_tx_key(ngtcp2_conn *conn, ngtcp2_encryption_level level, void *user_data) {
   return ngtcp2_conn_is_server2(conn) ? bare_quic__on_application_key(conn, level, user_data) : 0;
-}
-
-// ngtcp2 forgets the streams opened as early data when it is rejected, so do
-// the same, and start HTTP/3 over once the handshake completes.
-static int
-bare_quic__on_early_data_rejected(ngtcp2_conn *conn, void *user_data) {
-  bare_quic_session_t *session = user_data;
-
-  if (session->h3) {
-    nghttp3_conn_del(session->h3);
-
-    session->h3 = NULL;
-  }
-
-  while (session->streams.head) {
-    bare_quic_stream_t *stream = bare_quic__entry(session->streams.head, bare_quic_stream_t, link);
-
-    bare_quic__emit_stream(session, bare_quic_event_stream_reset, stream->id, 0);
-
-    bare_quic__stream_destroy(session, stream);
-  }
-
-  return 0;
 }
 
 static int
@@ -2587,6 +2780,8 @@ bare_quic_endpoint_process(bare_quic_handle_t *handle) {
 
     bare_quic__heap_remove(handle, session);
 
+    if (session->shutdown_at && session->shutdown_at <= now) bare_quic__session_shutdown_now(session);
+
     int rv = ngtcp2_conn_handle_expiry(session->conn, now);
 
     if (rv == NGTCP2_ERR_IDLE_CLOSE) bare_quic__session_drop(session, bare_quic_close_idle, NULL);
@@ -2661,6 +2856,8 @@ bare_quic_session_close(bare_quic_handle_t *handle, uint32_t id, bool app, uint6
   session->close_requested = true;
   session->close_flush = session->h3 != NULL;
 
+  if (session->h3) bare_quic__session_shutdown_now(session);
+
   bare_quic__session_wake(session);
 
   return bare_quic_ok;
@@ -2722,7 +2919,13 @@ bare_quic_session_shutdown(bare_quic_handle_t *handle, uint32_t id) {
 
   if (session == NULL || session->h3 == NULL) return bare_quic_invalid_state;
 
-  if (nghttp3_conn_shutdown(session->h3) != 0) return bare_quic_failed;
+  if (session->h3_shutdown || session->shutdown_at) return bare_quic_ok;
+
+  // The notice stops the peer from opening streams, and the final GOAWAY
+  // follows once it has had a couple of round trips to arrive.
+  if (nghttp3_conn_submit_shutdown_notice(session->h3) != 0) return bare_quic_failed;
+
+  session->shutdown_at = bare_quic__now() + 2 * ngtcp2_conn_get_pto2(session->conn);
 
   bare_quic__session_wake(session);
 
@@ -2744,7 +2947,9 @@ bare_quic_stream_write(bare_quic_handle_t *handle, uint32_t id, uint64_t stream_
   stream->end = (flags & bare_quic_write_end) != 0;
   stream->want_trailers = (flags & bare_quic_write_trailers) != 0;
 
-  if (session->h3) {
+  if (stream->rejected) {
+    // Sent once the stream is opened again.
+  } else if (session->h3) {
     if (stream->body) nghttp3_conn_resume_stream(session->h3, stream->id);
   } else if (bare_quic__stream_sendable(stream) && !bare_quic__list_has(&session->ready, &stream->ready)) {
     bare_quic__list_push(&session->ready, &stream->ready);
@@ -2858,50 +3063,47 @@ int
 bare_quic_stream_send_headers(bare_quic_handle_t *handle, uint32_t id, uint64_t stream_id, int kind, const uint8_t *fields, size_t len, bool terminal) {
   bare_quic_session_t *session = bare_quic__open_session(handle, id);
 
-  if (session == NULL || session->h3 == NULL) return bare_quic_invalid_state;
+  if (session == NULL) return bare_quic_invalid_state;
 
   bare_quic_stream_t *stream = bare_quic__stream_find(session, stream_id);
 
   if (stream == NULL || stream->write_done) return bare_quic_invalid_state;
 
-  size_t count;
-  nghttp3_nv *nva = bare_quic__fields_decode(fields, len, &count);
+  // A stream waiting to be opened again sends its headers then.
+  if (stream->rejected) {
+    if (kind != bare_quic_headers_initial) return bare_quic_invalid_state;
 
-  if (nva == NULL) return bare_quic_failed;
-
-  static const nghttp3_data_reader reader = {bare_quic__on_http3_read_data};
-
-  const nghttp3_data_reader *body = terminal ? NULL : &reader;
-
-  int rv;
-
-  switch (kind) {
-  case bare_quic_headers_informational:
-    rv = nghttp3_conn_submit_info(session->h3, stream->id, nva, count);
-    break;
-
-  case bare_quic_headers_trailing:
-    rv = nghttp3_conn_submit_trailers(session->h3, stream->id, nva, count);
-
-    if (rv == 0) nghttp3_conn_resume_stream(session->h3, stream->id);
-    break;
-
-  default:
-    if (ngtcp2_conn_is_server2(session->conn)) {
-      rv = nghttp3_conn_submit_response(session->h3, stream->id, nva, count, body);
-    } else {
-      rv = nghttp3_conn_submit_request(session->h3, stream->id, nva, count, body, NULL);
-    }
-
-    if (rv == 0) {
-      if (terminal) stream->end = stream->fin_sent = true;
-      else stream->body = true;
-    }
+    return bare_quic__stream_keep(stream, fields, len, terminal) < 0 ? bare_quic_failed : bare_quic_ok;
   }
 
-  free(nva);
+  if (session->h3 == NULL) return bare_quic_invalid_state;
 
-  if (rv != 0) return bare_quic_failed;
+  if (kind == bare_quic_headers_initial) {
+    if (bare_quic__stream_submit(session, stream, fields, len, terminal) < 0) return bare_quic_failed;
+
+    // Kept in case the server rejects the early data that carries them, which
+    // a failure to keep them only turns into a reset.
+    if (!ngtcp2_conn_get_handshake_completed(session->conn)) bare_quic__stream_keep(stream, fields, len, terminal);
+  } else {
+    size_t count;
+    nghttp3_nv *nva = bare_quic__fields_decode(fields, len, &count);
+
+    if (nva == NULL) return bare_quic_failed;
+
+    int rv;
+
+    if (kind == bare_quic_headers_informational) {
+      rv = nghttp3_conn_submit_info(session->h3, stream->id, nva, count);
+    } else {
+      rv = nghttp3_conn_submit_trailers(session->h3, stream->id, nva, count);
+
+      if (rv == 0) nghttp3_conn_resume_stream(session->h3, stream->id);
+    }
+
+    free(nva);
+
+    if (rv != 0) return bare_quic_failed;
+  }
 
   bare_quic__session_wake(session);
 
@@ -2930,6 +3132,22 @@ bare_quic_stream_set_priority(bare_quic_handle_t *handle, uint32_t id, uint64_t 
   if (rv != 0) return bare_quic_failed;
 
   bare_quic__session_wake(session);
+
+  return bare_quic_ok;
+}
+
+int
+bare_quic_stream_get_priority(bare_quic_handle_t *handle, uint32_t id, uint64_t stream_id, uint32_t *urgency, bool *incremental) {
+  bare_quic_session_t *session = bare_quic__open_session(handle, id);
+
+  if (session == NULL || session->h3 == NULL || !ngtcp2_conn_is_server2(session->conn)) return bare_quic_invalid_state;
+
+  nghttp3_pri pri;
+
+  if (nghttp3_conn_get_stream_priority2(session->h3, &pri, (int64_t) stream_id) != 0) return bare_quic_failed;
+
+  *urgency = pri.urgency;
+  *incremental = pri.inc != 0;
 
   return bare_quic_ok;
 }

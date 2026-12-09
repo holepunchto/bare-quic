@@ -32,6 +32,8 @@ enum {
   bare_quic_event_stream_headers = 14,
   bare_quic_event_stream_want_trailers = 15,
   bare_quic_event_goaway = 16,
+  bare_quic_event_settings = 17,
+  bare_quic_event_stream_reopened = 18,
 };
 
 enum {
@@ -223,6 +225,10 @@ bare_quic_stream_send_headers(bare_quic_handle_t *handle, uint32_t session, uint
 // Set the priority of an HTTP/3 stream, as an urgency from 0 to 7.
 int
 bare_quic_stream_set_priority(bare_quic_handle_t *handle, uint32_t session, uint64_t stream, uint32_t urgency, bool incremental);
+
+// Get the priority that the client of a server stream asked for.
+int
+bare_quic_stream_get_priority(bare_quic_handle_t *handle, uint32_t session, uint64_t stream, uint32_t *urgency, bool *incremental);
 
 // The number of bytes that can be read, or a negative status if the stream is
 // done reading.
