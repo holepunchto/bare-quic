@@ -113,11 +113,8 @@ struct bare_quic_stream_s {
   bool closed;
 
   // The HTTP/3 header block being received, encoded as for events.
-  uint8_t *fields;
-  size_t fields_len;
-  size_t fields_cap;
+  CBB fields;
   uint64_t fields_count;
-  uint64_t fields_size;
 
   // Whether the body is handed to nghttp3, which only asks for it once the
   // initial headers are sent.
@@ -180,7 +177,6 @@ struct bare_quic_session_s {
   // keys for it are installed.
   bool http3;
   nghttp3_conn *h3;
-  int64_t control;
 
   bool finished;
   int state;
@@ -208,7 +204,6 @@ struct bare_quic_session_s {
   bare_quic_datagram_t *datagrams_head;
   bare_quic_datagram_t *datagrams_tail;
   size_t datagrams_len;
-  size_t max_datagrams;
   uint64_t next_datagram;
 
   uint64_t datagrams_received;
@@ -267,15 +262,23 @@ bare_quic__addrlen(const struct sockaddr *addr) {
   return addr->sa_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
 }
 
+// Copy `addr` into the larger, zeroed `dest` of `size` bytes.
 static inline void
-bare_quic__copy_addr(ngtcp2_sockaddr_union *dest, const struct sockaddr *addr) {
-  memset(dest, 0, sizeof(*dest));
+bare_quic__copy_addr(void *dest, size_t size, const struct sockaddr *addr) {
+  memset(dest, 0, size);
   memcpy(dest, addr, bare_quic__addrlen(addr));
 }
 
 static inline bool
 bare_quic__random(uint8_t *data, size_t len) {
   return RAND_bytes(data, len) == 1;
+}
+
+static void
+bare_quic__must_random(uint8_t *data, size_t len) {
+  bool ok = bare_quic__random(data, len);
+  assert(ok);
+  (void) ok;
 }
 
 static inline bool
@@ -466,7 +469,7 @@ bare_quic__emit_stream(bare_quic_session_t *session, uint32_t kind, int64_t stre
 // Stateless packets
 
 static bare_quic_packet_t *
-bare_quic__packet_new(size_t len, const struct sockaddr *to) {
+bare_quic__packet_new(const uint8_t *data, size_t len, const struct sockaddr *to) {
   bare_quic_packet_t *packet = malloc(sizeof(bare_quic_packet_t) + len);
 
   if (packet == NULL) return NULL;
@@ -474,8 +477,9 @@ bare_quic__packet_new(size_t len, const struct sockaddr *to) {
   packet->next = NULL;
   packet->len = len;
 
-  memset(&packet->to, 0, sizeof(packet->to));
-  memcpy(&packet->to, to, bare_quic__addrlen(to));
+  memcpy(packet->data, data, len);
+
+  bare_quic__copy_addr(&packet->to, sizeof(packet->to), to);
 
   return packet;
 }
@@ -484,11 +488,9 @@ static void
 bare_quic__queue_stateless(bare_quic_handle_t *handle, const uint8_t *data, size_t len, const struct sockaddr *to) {
   if (handle->stateless_len >= BARE_QUIC_MAX_STATELESS) return;
 
-  bare_quic_packet_t *packet = bare_quic__packet_new(len, to);
+  bare_quic_packet_t *packet = bare_quic__packet_new(data, len, to);
 
   if (packet == NULL) return;
-
-  memcpy(packet->data, data, len);
 
   if (handle->stateless_tail) handle->stateless_tail->next = packet;
   else handle->stateless_head = packet;
@@ -513,6 +515,8 @@ bare_quic__stream_new(bare_quic_session_t *session) {
   if (stream == NULL) return NULL;
 
   stream->id = -1;
+
+  CBB_zero(&stream->fields);
 
   bare_quic__list_push(&session->streams, &stream->link);
 
@@ -564,7 +568,7 @@ bare_quic__stream_destroy(bare_quic_session_t *session, bare_quic_stream_t *stre
   bare_quic__stream_free_output(stream);
 
   free(stream->in);
-  free(stream->fields);
+  CBB_cleanup(&stream->fields);
   free(stream);
 }
 
@@ -639,9 +643,12 @@ bare_quic__stream_append(bare_quic_stream_t *stream, const bare_quic_bytes_t *ch
   return 0;
 }
 
+// Point `vecs` at the data still to send, and set `total` to its length.
 static size_t
-bare_quic__stream_vecs(const bare_quic_stream_t *stream, ngtcp2_vec *vecs, size_t max) {
+bare_quic__stream_vecs(const bare_quic_stream_t *stream, ngtcp2_vec *vecs, size_t max, uint64_t *total) {
   size_t len = 0;
+
+  *total = 0;
 
   bare_quic_chunk_t *chunk = stream->cursor;
   size_t offset = stream->cursor_offset;
@@ -650,6 +657,7 @@ bare_quic__stream_vecs(const bare_quic_stream_t *stream, ngtcp2_vec *vecs, size_
     if (offset < chunk->len) {
       vecs[len].base = chunk->data + offset;
       vecs[len].len = chunk->len - offset;
+      *total += vecs[len].len;
       len++;
     }
 
@@ -725,6 +733,35 @@ bare_quic__stream_receive(bare_quic_stream_t *stream, const uint8_t *data, size_
 
   memcpy(stream->in + stream->in_start + stream->in_len, data, len);
   stream->in_len += len;
+
+  return 0;
+}
+
+// Return the flow control credit of `len` bytes that will not be read.
+static inline void
+bare_quic__consume(ngtcp2_conn *conn, int64_t id, uint64_t len) {
+  ngtcp2_conn_extend_max_stream_offset(conn, id, len);
+  ngtcp2_conn_extend_max_offset(conn, len);
+}
+
+// Buffer data for `stream` to be read, or drop it if nothing will read it.
+static int
+bare_quic__stream_deliver(bare_quic_session_t *session, bare_quic_stream_t *stream, int64_t id, const uint8_t *data, size_t len, bool fin) {
+  if (stream == NULL || stream->read_done) {
+    bare_quic__consume(session->conn, id, len);
+
+    return 0;
+  }
+
+  if (len > 0 && bare_quic__stream_receive(stream, data, len) < 0) return -1;
+
+  if (fin) stream->fin_received = true;
+
+  if (!stream->signaled) {
+    stream->signaled = true;
+
+    bare_quic__emit_stream(session, bare_quic_event_stream_readable, id, 0);
+  }
 
   return 0;
 }
@@ -872,11 +909,19 @@ bare_quic__session_drop(bare_quic_session_t *session, uint32_t flags, const ngtc
 
 // Close the session with `error`, which takes effect when the session next
 // sends.
-static void
-bare_quic__session_fail(bare_quic_session_t *session, int rv) {
-  if (session->close_requested || session->state != bare_quic_state_open) return;
+// Mark an open session to close, returning whether it was not already.
+static bool
+bare_quic__session_request_close(bare_quic_session_t *session) {
+  if (session->close_requested || session->state != bare_quic_state_open) return false;
 
   session->close_requested = true;
+
+  return true;
+}
+
+static void
+bare_quic__session_fail(bare_quic_session_t *session, int rv) {
+  if (!bare_quic__session_request_close(session)) return;
 
   if (rv == NGTCP2_ERR_CRYPTO && ngtcp2_conn_get_tls_alert2(session->conn) != 0) {
     ngtcp2_ccerr_set_tls_alert(&session->error, ngtcp2_conn_get_tls_alert2(session->conn), NULL, 0);
@@ -889,9 +934,7 @@ bare_quic__session_fail(bare_quic_session_t *session, int rv) {
 // fail the callback that ran into it.
 static int
 bare_quic__session_fail_http3(bare_quic_session_t *session, int rv) {
-  if (!session->close_requested && session->state == bare_quic_state_open) {
-    session->close_requested = true;
-
+  if (bare_quic__session_request_close(session)) {
     ngtcp2_ccerr_set_application_error(&session->error, nghttp3_err_infer_quic_app_error_code(rv), NULL, 0);
   }
 
@@ -992,7 +1035,6 @@ bare_quic__session_new(bare_quic_handle_t *handle, const bare_quic_config_t *con
   session->tls = tls;
   session->config = *config;
   session->state = bare_quic_state_open;
-  session->max_datagrams = config->max_pending_datagrams == 0 ? 1 : config->max_pending_datagrams;
   session->heap_index = SIZE_MAX;
 
   memcpy(session->stream_ids.key, handle->ids.key, sizeof(session->stream_ids.key));
@@ -1000,7 +1042,7 @@ bare_quic__session_new(bare_quic_handle_t *handle, const bare_quic_config_t *con
   session->ref.get_conn = bare_quic__get_conn;
   session->ref.user_data = session;
 
-  bare_quic__copy_addr(&session->peer, peer);
+  bare_quic__copy_addr(&session->peer, sizeof(session->peer), peer);
 
   ngtcp2_ccerr_default(&session->error);
 
@@ -1018,32 +1060,6 @@ bare_quic__is_http3(const uint8_t *alpn, size_t len) {
   return len == 2 && memcmp(alpn, "h3", 2) == 0;
 }
 
-static inline void
-bare_quic__put_u32(uint8_t *data, uint32_t value) {
-  data[0] = (uint8_t) (value >> 24);
-  data[1] = (uint8_t) (value >> 16);
-  data[2] = (uint8_t) (value >> 8);
-  data[3] = (uint8_t) value;
-}
-
-static int
-bare_quic__fields_reserve(bare_quic_stream_t *stream, size_t len) {
-  if (stream->fields_len + len <= stream->fields_cap) return 0;
-
-  size_t capacity = stream->fields_cap == 0 ? 256 : stream->fields_cap;
-
-  while (capacity < stream->fields_len + len) capacity *= 2;
-
-  uint8_t *fields = realloc(stream->fields, capacity);
-
-  if (fields == NULL) return -1;
-
-  stream->fields = fields;
-  stream->fields_cap = capacity;
-
-  return 0;
-}
-
 static inline bool
 bare_quic__get_field(CBS *cbs, CBS *out) {
   uint32_t len;
@@ -1055,29 +1071,24 @@ bare_quic__get_field(CBS *cbs, CBS *out) {
 // header fields that point into it.
 static nghttp3_nv *
 bare_quic__fields_decode(const uint8_t *data, size_t len, size_t *count) {
-  CBS cbs, name, value;
-
-  size_t n = 0;
-
-  CBS_init(&cbs, data, len);
-
-  while (CBS_len(&cbs) > 0) {
-    if (!bare_quic__get_field(&cbs, &name) || !bare_quic__get_field(&cbs, &value)) return NULL;
-
-    n++;
-  }
-
-  nghttp3_nv *nva = malloc((n == 0 ? 1 : n) * sizeof(nghttp3_nv));
+  // A field takes at least the 8 bytes of its two lengths.
+  nghttp3_nv *nva = malloc((len / 8 + 1) * sizeof(nghttp3_nv));
 
   if (nva == NULL) return NULL;
 
+  CBS cbs, name, value;
   CBS_init(&cbs, data, len);
 
-  for (size_t i = 0; i < n; i++) {
-    bare_quic__get_field(&cbs, &name);
-    bare_quic__get_field(&cbs, &value);
+  size_t n = 0;
 
-    nva[i] = (nghttp3_nv){
+  while (CBS_len(&cbs) > 0) {
+    if (!bare_quic__get_field(&cbs, &name) || !bare_quic__get_field(&cbs, &value)) {
+      free(nva);
+
+      return NULL;
+    }
+
+    nva[n++] = (nghttp3_nv){
       .name = CBS_data(&name),
       .value = CBS_data(&value),
       .namelen = CBS_len(&name),
@@ -1089,13 +1100,6 @@ bare_quic__fields_decode(const uint8_t *data, size_t len, size_t *count) {
   *count = n;
 
   return nva;
-}
-
-static void
-bare_quic__http3_rand(uint8_t *dest, size_t len) {
-  bool ok = bare_quic__random(dest, len);
-  assert(ok);
-  (void) ok;
 }
 
 static int
@@ -1112,22 +1116,7 @@ bare_quic__on_http3_recv_data(nghttp3_conn *conn, int64_t id, const uint8_t *dat
   bare_quic_session_t *session = user_data;
   bare_quic_stream_t *stream = bare_quic__stream_find(session, (uint64_t) id);
 
-  if (stream == NULL || stream->read_done) {
-    ngtcp2_conn_extend_max_stream_offset(session->conn, id, len);
-    ngtcp2_conn_extend_max_offset(session->conn, len);
-
-    return 0;
-  }
-
-  if (bare_quic__stream_receive(stream, data, len) < 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
-
-  if (!stream->signaled) {
-    stream->signaled = true;
-
-    bare_quic__emit_stream(session, bare_quic_event_stream_readable, id, 0);
-  }
-
-  return 0;
+  return bare_quic__stream_deliver(session, stream, id, data, len, false) == 0 ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
 }
 
 // Return the credit of framing that nghttp3 only consumed once a blocked
@@ -1136,8 +1125,7 @@ static int
 bare_quic__on_http3_deferred_consume(nghttp3_conn *conn, int64_t id, size_t consumed, void *user_data, void *stream_user_data) {
   bare_quic_session_t *session = user_data;
 
-  ngtcp2_conn_extend_max_stream_offset(session->conn, id, consumed);
-  ngtcp2_conn_extend_max_offset(session->conn, consumed);
+  bare_quic__consume(session->conn, id, consumed);
 
   return 0;
 }
@@ -1146,13 +1134,13 @@ static int
 bare_quic__on_http3_begin_headers(nghttp3_conn *conn, int64_t id, void *user_data, void *stream_user_data) {
   bare_quic_stream_t *stream = bare_quic__stream_find(user_data, (uint64_t) id);
 
-  if (stream) {
-    stream->fields_len = 0;
-    stream->fields_count = 0;
-    stream->fields_size = 0;
-  }
+  if (stream == NULL) return 0;
 
-  return 0;
+  stream->fields_count = 0;
+
+  CBB_cleanup(&stream->fields);
+
+  return CBB_init(&stream->fields, 256) ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
 }
 
 // Fields beyond the limits of the session are dropped, as in Node.js.
@@ -1170,67 +1158,51 @@ bare_quic__on_http3_recv_header(nghttp3_conn *conn, int64_t id, int32_t token, n
 
   if (config->max_header_pairs && stream->fields_count >= config->max_header_pairs) return 0;
 
-  if (config->max_header_length && stream->fields_size + n.len + v.len > config->max_header_length) return 0;
+  size_t size = CBB_len(&stream->fields) - 8 * stream->fields_count;
 
-  if (bare_quic__fields_reserve(stream, 8 + n.len + v.len) < 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
+  if (config->max_header_length && size + n.len + v.len > config->max_header_length) return 0;
 
-  uint8_t *data = stream->fields + stream->fields_len;
+  bool ok = CBB_add_u32(&stream->fields, (uint32_t) n.len) &&
+            CBB_add_bytes(&stream->fields, n.base, n.len) &&
+            CBB_add_u32(&stream->fields, (uint32_t) v.len) &&
+            CBB_add_bytes(&stream->fields, v.base, v.len);
 
-  bare_quic__put_u32(data, (uint32_t) n.len);
-  memcpy(data + 4, n.base, n.len);
+  if (!ok) return NGHTTP3_ERR_CALLBACK_FAILURE;
 
-  data += 4 + n.len;
-
-  bare_quic__put_u32(data, (uint32_t) v.len);
-  memcpy(data + 4, v.base, v.len);
-
-  stream->fields_len += 8 + n.len + v.len;
   stream->fields_count++;
-  stream->fields_size += n.len + v.len;
 
   return 0;
 }
 
-static int
-bare_quic__emit_fields(bare_quic_session_t *session, int64_t id, uint32_t flags) {
+// Emit the header block received on `id`, flagged with its kind.
+static void
+bare_quic__emit_fields(bare_quic_session_t *session, int64_t id, int kind) {
   bare_quic_stream_t *stream = bare_quic__stream_find(session, (uint64_t) id);
 
-  if (stream == NULL) return 0;
+  if (stream == NULL) return;
 
-  // A block without fields still has data, unlike events that carry none.
-  const uint8_t *data = stream->fields ? stream->fields : (const uint8_t *) "";
-
-  bare_quic__emit(session->endpoint, bare_quic_event_stream_headers, session->id, (uint64_t) id, 0, flags, data, stream->fields_len);
-
-  return 0;
+  bare_quic__emit(session->endpoint, bare_quic_event_stream_headers, session->id, (uint64_t) id, 0, (uint32_t) kind, CBB_data(&stream->fields), CBB_len(&stream->fields));
 }
 
 static int
 bare_quic__on_http3_end_headers(nghttp3_conn *conn, int64_t id, int fin, void *user_data, void *stream_user_data) {
-  return bare_quic__emit_fields(user_data, id, 0);
+  bare_quic__emit_fields(user_data, id, bare_quic_headers_initial);
+
+  return 0;
 }
 
 static int
 bare_quic__on_http3_end_trailers(nghttp3_conn *conn, int64_t id, int fin, void *user_data, void *stream_user_data) {
-  return bare_quic__emit_fields(user_data, id, bare_quic_headers_trailers);
+  bare_quic__emit_fields(user_data, id, bare_quic_headers_trailing);
+
+  return 0;
 }
 
 static int
 bare_quic__on_http3_end_stream(nghttp3_conn *conn, int64_t id, void *user_data, void *stream_user_data) {
   bare_quic_session_t *session = user_data;
-  bare_quic_stream_t *stream = bare_quic__stream_find(session, (uint64_t) id);
 
-  if (stream == NULL || stream->read_done) return 0;
-
-  stream->fin_received = true;
-
-  if (!stream->signaled) {
-    stream->signaled = true;
-
-    bare_quic__emit_stream(session, bare_quic_event_stream_readable, id, 0);
-  }
-
-  return 0;
+  return bare_quic__stream_deliver(session, bare_quic__stream_find(session, (uint64_t) id), id, NULL, 0, true);
 }
 
 static int
@@ -1255,7 +1227,7 @@ static int
 bare_quic__on_http3_shutdown(nghttp3_conn *conn, int64_t id, void *user_data) {
   bare_quic_session_t *session = user_data;
 
-  bare_quic__emit(session->endpoint, bare_quic_event_goaway, session->id, (uint64_t) id, 0, 0, NULL, 0);
+  bare_quic__emit_stream(session, bare_quic_event_goaway, id, 0);
 
   return 0;
 }
@@ -1273,11 +1245,8 @@ bare_quic__on_http3_read_data(nghttp3_conn *conn, int64_t id, nghttp3_vec *vecs,
     return 0;
   }
 
-  size_t vecs_len = bare_quic__stream_vecs(stream, (ngtcp2_vec *) vecs, len);
-
-  size_t covered = 0;
-
-  for (size_t i = 0; i < vecs_len; i++) covered += vecs[i].len;
+  uint64_t covered;
+  size_t vecs_len = bare_quic__stream_vecs(stream, (ngtcp2_vec *) vecs, len, &covered);
 
   bare_quic__stream_advance(stream, covered);
 
@@ -1324,7 +1293,7 @@ bare_quic__session_start_http3(bare_quic_session_t *session) {
     .end_stream = bare_quic__on_http3_end_stream,
     .reset_stream = bare_quic__on_http3_reset_stream,
     .shutdown = bare_quic__on_http3_shutdown,
-    .rand = bare_quic__http3_rand,
+    .rand = bare_quic__must_random,
   };
 
   const bare_quic_config_t *config = &session->config;
@@ -1363,7 +1332,6 @@ bare_quic__session_start_http3(bare_quic_session_t *session) {
   if (server) nghttp3_conn_set_max_client_streams_bidi(h3, config->initial_max_streams_bidi);
 
   session->h3 = h3;
-  session->control = control;
 
   return 0;
 }
@@ -1372,9 +1340,7 @@ bare_quic__session_start_http3(bare_quic_session_t *session) {
 
 static void
 bare_quic__on_rand(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *ctx) {
-  bool ok = bare_quic__random(dest, len);
-  assert(ok);
-  (void) ok;
+  bare_quic__must_random(dest, len);
 }
 
 static int
@@ -1441,30 +1407,14 @@ bare_quic__on_recv_stream_data(ngtcp2_conn *conn, uint32_t flags, int64_t id, ui
 
     if (consumed < 0) return bare_quic__session_fail_http3(session, (int) consumed);
 
-    ngtcp2_conn_extend_max_stream_offset(conn, id, (uint64_t) consumed);
-    ngtcp2_conn_extend_max_offset(conn, (uint64_t) consumed);
+    bare_quic__consume(conn, id, (uint64_t) consumed);
 
     return 0;
   }
 
-  if (stream == NULL || stream->read_done) {
-    ngtcp2_conn_extend_max_stream_offset(conn, id, len);
-    ngtcp2_conn_extend_max_offset(conn, len);
+  bool fin = flags & NGTCP2_STREAM_DATA_FLAG_FIN;
 
-    return 0;
-  }
-
-  if (len > 0 && bare_quic__stream_receive(stream, data, len) < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
-
-  if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) stream->fin_received = true;
-
-  if (!stream->signaled) {
-    stream->signaled = true;
-
-    bare_quic__emit_stream(session, bare_quic_event_stream_readable, id, 0);
-  }
-
-  return 0;
+  return bare_quic__stream_deliver(session, stream, id, data, len, fin) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
 }
 
 static int
@@ -1557,15 +1507,20 @@ bare_quic__on_recv_stop_sending(ngtcp2_conn *conn, int64_t id, uint64_t code, vo
   return 0;
 }
 
+static void
+bare_quic__session_unblock(bare_quic_session_t *session, bool *blocked) {
+  if (!*blocked) return;
+
+  *blocked = false;
+
+  bare_quic__emit_session(session, bare_quic_event_streams_available);
+}
+
 static int
 bare_quic__on_extend_streams_bidi(ngtcp2_conn *conn, uint64_t max, void *user_data) {
   bare_quic_session_t *session = user_data;
 
-  if (session->blocked_bidi) {
-    session->blocked_bidi = false;
-
-    bare_quic__emit_session(session, bare_quic_event_streams_available);
-  }
+  bare_quic__session_unblock(session, &session->blocked_bidi);
 
   return 0;
 }
@@ -1574,11 +1529,7 @@ static int
 bare_quic__on_extend_streams_uni(ngtcp2_conn *conn, uint64_t max, void *user_data) {
   bare_quic_session_t *session = user_data;
 
-  if (session->blocked_uni) {
-    session->blocked_uni = false;
-
-    bare_quic__emit_session(session, bare_quic_event_streams_available);
-  }
+  bare_quic__session_unblock(session, &session->blocked_uni);
 
   return 0;
 }
@@ -1609,7 +1560,9 @@ bare_quic__on_extend_stream_data(ngtcp2_conn *conn, int64_t id, uint64_t max, vo
 // The application protocol is known once the keys for it are installed: on
 // sending for servers and on receiving for clients.
 static int
-bare_quic__on_application_key(bare_quic_session_t *session, ngtcp2_encryption_level level) {
+bare_quic__on_application_key(ngtcp2_conn *conn, ngtcp2_encryption_level level, void *user_data) {
+  bare_quic_session_t *session = user_data;
+
   if (level != NGTCP2_ENCRYPTION_LEVEL_1RTT) return 0;
 
   const uint8_t *alpn;
@@ -1620,25 +1573,19 @@ bare_quic__on_application_key(bare_quic_session_t *session, ngtcp2_encryption_le
 
   if (bare_quic__session_start_http3(session) < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
 
-  if (session->blocked_bidi) {
-    session->blocked_bidi = false;
-
-    bare_quic__emit_session(session, bare_quic_event_streams_available);
-  }
+  bare_quic__session_unblock(session, &session->blocked_bidi);
 
   return 0;
 }
 
 static int
 bare_quic__on_rx_key(ngtcp2_conn *conn, ngtcp2_encryption_level level, void *user_data) {
-  bare_quic_session_t *session = user_data;
-
-  return session->http3 ? bare_quic__on_application_key(session, level) : 0;
+  return ngtcp2_conn_is_server2(conn) ? 0 : bare_quic__on_application_key(conn, level, user_data);
 }
 
 static int
 bare_quic__on_tx_key(ngtcp2_conn *conn, ngtcp2_encryption_level level, void *user_data) {
-  return ngtcp2_conn_is_server2(conn) ? bare_quic__on_application_key(user_data, level) : 0;
+  return ngtcp2_conn_is_server2(conn) ? bare_quic__on_application_key(conn, level, user_data) : 0;
 }
 
 // ngtcp2 forgets the streams opened as early data when it is rejected, so do
@@ -1884,7 +1831,7 @@ bare_quic_endpoint_create(const struct sockaddr *local) {
 
   if (handle == NULL) return NULL;
 
-  bare_quic__copy_addr(&handle->local, local);
+  bare_quic__copy_addr(&handle->local, sizeof(handle->local), local);
 
   handle->next_id = 1;
 
@@ -2007,6 +1954,8 @@ err:
 
 static bool
 bare_quic__over_limit(const bare_quic_handle_t *handle, const struct sockaddr *peer) {
+  if (handle->max_connections_total == 0 && handle->max_connections_per_host == 0) return false;
+
   uint32_t total = 0;
   uint32_t host = 0;
 
@@ -2325,9 +2274,7 @@ bare_quic__write_close(bare_quic_session_t *session, uint8_t *out, size_t len, n
   session->state = bare_quic_state_closing;
   session->deadline = now + 3 * ngtcp2_conn_get_pto2(session->conn);
 
-  session->close_packet = bare_quic__packet_new((size_t) written, (const struct sockaddr *) path->remote.addr);
-
-  if (session->close_packet) memcpy(session->close_packet->data, out, (size_t) written);
+  session->close_packet = bare_quic__packet_new(out, (size_t) written, (const struct sockaddr *) path->remote.addr);
 
   bare_quic__session_finish(session, 0, &session->error);
 
@@ -2398,11 +2345,8 @@ bare_quic__write_streams(bare_quic_session_t *session, uint8_t *out, size_t len,
     }
 
     ngtcp2_vec vecs[BARE_QUIC_MAX_VECS];
-    size_t vecs_len = bare_quic__stream_vecs(stream, vecs, BARE_QUIC_MAX_VECS);
-
-    uint64_t covered = 0;
-
-    for (size_t i = 0; i < vecs_len; i++) covered += vecs[i].len;
+    uint64_t covered;
+    size_t vecs_len = bare_quic__stream_vecs(stream, vecs, BARE_QUIC_MAX_VECS, &covered);
 
     uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
 
@@ -2488,27 +2432,6 @@ bare_quic__write_http3(bare_quic_session_t *session, uint8_t *out, size_t len, n
   }
 }
 
-// Write what is left on the control stream, such as a GOAWAY, so that it
-// precedes the close.
-static ngtcp2_ssize
-bare_quic__write_control(bare_quic_session_t *session, uint8_t *out, size_t len, ngtcp2_path *path, uint64_t now) {
-  int64_t id = -1;
-  int fin = 0;
-
-  nghttp3_vec vecs[BARE_QUIC_MAX_VECS];
-  nghttp3_ssize vecs_len = nghttp3_conn_writev_stream(session->h3, &id, &fin, vecs, BARE_QUIC_MAX_VECS);
-
-  if (vecs_len <= 0 || id != session->control) return 0;
-
-  ngtcp2_ssize consumed = -1;
-
-  ngtcp2_ssize written = ngtcp2_conn_writev_stream(session->conn, path, NULL, out, len, &consumed, NGTCP2_WRITE_STREAM_FLAG_NONE, id, (const ngtcp2_vec *) vecs, (size_t) vecs_len, now);
-
-  if (consumed > 0) nghttp3_conn_add_write_offset(session->h3, id, (uint64_t) consumed);
-
-  return written > 0 ? written : 0;
-}
-
 // Write one packet for `session`, packing in datagrams first and then the data
 // of streams.
 static ngtcp2_ssize
@@ -2543,9 +2466,13 @@ bare_quic__session_send(bare_quic_session_t *session, uint8_t *out, size_t len, 
   ngtcp2_ssize written;
 
   if (session->close_requested) {
-    written = session->close_flush ? bare_quic__write_control(session, out, len, &storage.path, now) : 0;
+    written = session->close_flush ? bare_quic__write_packet(session, out, len, &storage.path, now) : 0;
 
-    if (written == 0) written = bare_quic__write_close(session, out, len, &storage.path, now);
+    if (written <= 0) {
+      session->close_flush = false;
+
+      written = bare_quic__write_close(session, out, len, &storage.path, now);
+    }
   } else if (session->burst >= ngtcp2_conn_get_send_quantum2(session->conn)) {
     written = 0;
   } else {
@@ -2570,8 +2497,7 @@ bare_quic__session_send(bare_quic_session_t *session, uint8_t *out, size_t len, 
 
   session->burst += (size_t) written;
 
-  memset(to, 0, sizeof(*to));
-  memcpy(to, storage.path.remote.addr, storage.path.remote.addrlen);
+  bare_quic__copy_addr(to, sizeof(*to), (const struct sockaddr *) storage.path.remote.addr);
 
   return (size_t) written;
 }
@@ -3037,7 +2963,9 @@ bare_quic_session_send_datagram(bare_quic_handle_t *handle, uint32_t id, const u
 
   if (len > bare_quic__max_datagram_size(session)) return bare_quic_failed;
 
-  if (session->datagrams_len >= session->max_datagrams) return bare_quic_done;
+  uint64_t max = session->config.max_pending_datagrams;
+
+  if (session->datagrams_len >= (max == 0 ? 1 : max)) return bare_quic_done;
 
   bare_quic_datagram_t *datagram = malloc(sizeof(bare_quic_datagram_t) + len);
 

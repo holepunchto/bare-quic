@@ -32,6 +32,8 @@
 
 typedef utf8_t bare_quic_ip_t[INET6_ADDRSTRLEN + 1 /* '%' */ + UV_IF_NAMESIZE + 1 /* NULL */];
 
+typedef char bare_quic_string_buffer_t[256];
+
 typedef struct {
   uv_buf_t bufs[BARE_QUIC_SEND_BATCH_SIZE];
   uv_buf_t *buf_ptrs[BARE_QUIC_SEND_BATCH_SIZE];
@@ -161,6 +163,37 @@ bare_quic__get_ip(js_env_t *env, js_value_t *value, bare_quic_ip_t ip) {
   size_t len;
   err = js_get_value_string_utf8(env, value, ip, sizeof(bare_quic_ip_t), &len);
   assert(err == 0);
+}
+
+// Copy the string `value` into `buffer`, or into a new allocation if it does
+// not fit or `buffer` is NULL. Release it with `bare_quic__free_string()`.
+static char *
+bare_quic__get_string(js_env_t *env, js_value_t *value, bare_quic_string_buffer_t buffer, size_t *len) {
+  int err;
+
+  size_t str_len;
+  err = js_get_value_string_utf8(env, value, NULL, 0, &str_len);
+  assert(err == 0);
+
+  char *result = buffer;
+
+  if (buffer == NULL || str_len + 1 /* NULL */ > sizeof(bare_quic_string_buffer_t)) {
+    result = malloc(str_len + 1 /* NULL */);
+
+    if (result == NULL) return NULL;
+  }
+
+  err = js_get_value_string_utf8(env, value, (utf8_t *) result, str_len + 1 /* NULL */, NULL);
+  assert(err == 0);
+
+  if (len) *len = str_len;
+
+  return result;
+}
+
+static void
+bare_quic__free_string(char *string, char *buffer) {
+  if (string != buffer) free(string);
 }
 
 static inline int
@@ -591,19 +624,13 @@ bare_quic__create_ssl(js_env_t *env, bare_quic_tls_t *tls, const bare_quic_tls_o
   assert(err == 0);
 
   if (options->groups) {
-    size_t len;
-    err = js_get_value_string_utf8(env, options->groups, NULL, 0, &len);
-    assert(err == 0);
-
-    char *groups = malloc(len + 1);
+    bare_quic_string_buffer_t groups_buffer;
+    char *groups = bare_quic__get_string(env, options->groups, groups_buffer, NULL);
     if (groups == NULL) goto err;
-
-    err = js_get_value_string_utf8(env, options->groups, (utf8_t *) groups, len + 1, NULL);
-    assert(err == 0);
 
     err = SSL_CTX_set1_groups_list(ssl, groups);
 
-    free(groups);
+    bare_quic__free_string(groups, groups_buffer);
 
     if (err != 1) goto err;
   } else {
@@ -714,6 +741,20 @@ bare_quic__is_undefined(js_env_t *env, js_value_t *value) {
   return result;
 }
 
+// Read the options shared by tls() and setSNI(): verify, earlyData, keylog, ca
+// and groups.
+static bare_quic_tls_options_t
+bare_quic__get_tls_options(js_env_t *env, js_value_t **argv, bool server) {
+  return (bare_quic_tls_options_t){
+    .server = server,
+    .verify = (int) bare_quic__get_uint32(env, argv[0]),
+    .early_data = bare_quic__get_bool(env, argv[1]),
+    .keylog = bare_quic__get_bool(env, argv[2]),
+    .ca = bare_quic__is_undefined(env, argv[3]) ? NULL : argv[3],
+    .groups = bare_quic__is_undefined(env, argv[4]) ? NULL : argv[4],
+  };
+}
+
 // tls(server, alpn, verify, earlyData, keylog, ca, groups, certs, keys, verifyKey)
 static js_value_t *
 bare_quic_tls(js_env_t *env, js_callback_info_t *info) {
@@ -737,14 +778,7 @@ bare_quic_tls(js_env_t *env, js_callback_info_t *info) {
     return NULL;
   }
 
-  bare_quic_tls_options_t options = {
-    .server = bare_quic__get_bool(env, argv[0]),
-    .verify = (int) bare_quic__get_uint32(env, argv[2]),
-    .early_data = bare_quic__get_bool(env, argv[3]),
-    .keylog = bare_quic__get_bool(env, argv[4]),
-    .ca = bare_quic__is_undefined(env, argv[5]) ? NULL : argv[5],
-    .groups = bare_quic__is_undefined(env, argv[6]) ? NULL : argv[6],
-  };
+  bare_quic_tls_options_t options = bare_quic__get_tls_options(env, &argv[2], bare_quic__get_bool(env, argv[0]));
 
   uint8_t *alpn;
   size_t alpn_len;
@@ -814,14 +848,7 @@ bare_quic_set_sni(js_env_t *env, js_callback_info_t *info) {
   err = js_get_value_external(env, argv[0], (void **) &tls);
   assert(err == 0);
 
-  bare_quic_tls_options_t options = {
-    .server = true,
-    .verify = (int) bare_quic__get_uint32(env, argv[2]),
-    .early_data = bare_quic__get_bool(env, argv[3]),
-    .keylog = bare_quic__get_bool(env, argv[4]),
-    .ca = bare_quic__is_undefined(env, argv[5]) ? NULL : argv[5],
-    .groups = bare_quic__is_undefined(env, argv[6]) ? NULL : argv[6],
-  };
+  bare_quic_tls_options_t options = bare_quic__get_tls_options(env, &argv[2], true);
 
   uint32_t len;
   err = js_get_array_length(env, argv[1], &len);
@@ -846,16 +873,9 @@ bare_quic_set_sni(js_env_t *env, js_callback_info_t *info) {
       assert(err == 0);
     }
 
-    size_t name_len;
-    err = js_get_value_string_utf8(env, fields[0], NULL, 0, &name_len);
-    assert(err == 0);
-
-    sni[i].name = malloc(name_len + 1);
+    sni[i].name = bare_quic__get_string(env, fields[0], NULL, NULL);
 
     if (sni[i].name == NULL) goto err;
-
-    err = js_get_value_string_utf8(env, fields[0], (utf8_t *) sni[i].name, name_len + 1, NULL);
-    assert(err == 0);
 
     sni[i].ssl = bare_quic__create_ssl(env, tls, &options);
 
@@ -1405,18 +1425,18 @@ bare_quic_listen(js_env_t *env, js_callback_info_t *info) {
   return NULL;
 }
 
-// connect(handle, tls, config, port, ip, family, servername, ticket)
+// connect(handle, tls, config, port, ip, family, servername, ticket, http3)
 static js_value_t *
 bare_quic_connect(js_env_t *env, js_callback_info_t *info) {
   int err;
 
-  size_t argc = 8;
-  js_value_t *argv[8];
+  size_t argc = 9;
+  js_value_t *argv[9];
 
   err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
   assert(err == 0);
 
-  assert(argc == 8);
+  assert(argc == 9);
 
   bare_quic_endpoint_t *endpoint = bare_quic__get_endpoint(env, argv[0]);
 
@@ -1443,11 +1463,9 @@ bare_quic_connect(js_env_t *env, js_callback_info_t *info) {
     return NULL;
   }
 
+  bare_quic_string_buffer_t servername_buffer;
   size_t servername_len;
-  err = js_get_value_string_utf8(env, argv[6], NULL, 0, &servername_len);
-  assert(err == 0);
-
-  char *servername = malloc(servername_len + 1);
+  char *servername = bare_quic__get_string(env, argv[6], servername_buffer, &servername_len);
 
   if (servername == NULL) {
     bare_quic__throw_uv(env, UV_ENOMEM);
@@ -1455,13 +1473,10 @@ bare_quic_connect(js_env_t *env, js_callback_info_t *info) {
     return NULL;
   }
 
-  err = js_get_value_string_utf8(env, argv[6], (utf8_t *) servername, servername_len + 1, NULL);
-  assert(err == 0);
-
   SSL *ssl = SSL_new(tls->ssl);
 
   if (ssl == NULL) {
-    free(servername);
+    bare_quic__free_string(servername, servername_buffer);
 
     bare_quic__throw_tls(env, "Failed to create TLS session");
 
@@ -1483,7 +1498,7 @@ bare_quic_connect(js_env_t *env, js_callback_info_t *info) {
     if (err == 1) err = X509_VERIFY_PARAM_set1_host(param, servername, servername_len);
   }
 
-  free(servername);
+  bare_quic__free_string(servername, servername_buffer);
 
   if (err != 1) {
     SSL_free(ssl);
@@ -1497,7 +1512,7 @@ bare_quic_connect(js_env_t *env, js_callback_info_t *info) {
   size_t ticket_len = 0;
   bare_quic__get_view(env, argv[7], &ticket, &ticket_len);
 
-  bool http3 = tls->alpn_len == 3 && memcmp(tls->alpn, "\x02h3", 3) == 0;
+  bool http3 = bare_quic__get_bool(env, argv[8]);
 
   uint32_t session;
   err = bare_quic_endpoint_connect(endpoint->quic, &config, ssl, (struct sockaddr *) &addr, ticket, ticket_len, http3, &session);
@@ -2154,11 +2169,6 @@ bare_quic_peer_transport_params(js_env_t *env, js_callback_info_t *info) {
 
   bare_quic_transport_params_t params;
   err = bare_quic_session_peer_transport_params(endpoint->quic, bare_quic__get_uint32(env, argv[1]), &params);
-
-  if (err == bare_quic_done) {
-    err = js_get_undefined(env, &result);
-    assert(err == 0);
-  }
 
   if (err < 0) return result;
 

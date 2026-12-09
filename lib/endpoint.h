@@ -45,10 +45,6 @@ enum {
 };
 
 enum {
-  bare_quic_headers_trailers = 1 << 0,
-};
-
-enum {
   bare_quic_headers_initial = 0,
   bare_quic_headers_informational = 1,
   bare_quic_headers_trailing = 2,
